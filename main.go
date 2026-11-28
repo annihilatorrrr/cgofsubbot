@@ -15,6 +15,7 @@ import (
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers"
+	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers/filters/callbackquery"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers/filters/message"
 	"github.com/redis/go-redis/v9"
 )
@@ -26,6 +27,7 @@ const (
 	defaultAdminID int64 = 1594433798
 	cacheTTL             = 45 * time.Second
 	warnCooldown         = 15 * time.Second
+	muteDuration         = 1 * time.Minute
 )
 
 type ForceConfig struct {
@@ -38,6 +40,7 @@ var (
 	db          *redis.Client
 	ctxBg       = context.Background()
 	activeForce atomic.Pointer[ForceConfig]
+	istZone     = time.FixedZone("IST", 5*3600+30*60)
 )
 
 func loadConfig() {
@@ -107,10 +110,15 @@ func verifyBotAdmin(b *gotgbot.Bot, channelID int64) (string, bool) {
 	return chat.Title, status == "administrator" || status == "creator"
 }
 
-func isSubscribed(b *gotgbot.Bot, channelID, userID int64) bool {
+func checkSubscription(b *gotgbot.Bot, channelID, userID int64, bypassNegativeCache bool) bool {
 	key := fmt.Sprintf("sub:%d:%d", channelID, userID)
 	if val, err := db.Get(ctxBg, key).Result(); err == nil {
-		return val == "1"
+		if val == "1" {
+			return true
+		}
+		if !bypassNegativeCache {
+			return false
+		}
 	}
 	if exists, err := db.Exists(ctxBg, fmt.Sprintf("req:%d:%d", channelID, userID)).Result(); err == nil && exists > 0 {
 		_ = db.Set(ctxBg, key, "1", cacheTTL).Err()
@@ -129,35 +137,56 @@ func isSubscribed(b *gotgbot.Bot, channelID, userID int64) bool {
 	return ok
 }
 
+func isSubscribed(b *gotgbot.Bot, channelID, userID int64) bool {
+	return checkSubscription(b, channelID, userID, false)
+}
+
 func muteAndPrompt(b *gotgbot.Bot, chatID int64, user *gotgbot.User, cfg *ForceConfig) {
-	_, restrictErr := b.RestrictChatMember(chatID, user.Id, gotgbot.ChatPermissions{}, nil)
+	until := time.Now().In(istZone).Add(muteDuration)
+	_, restrictErr := b.RestrictChatMember(chatID, user.Id, gotgbot.ChatPermissions{}, &gotgbot.RestrictChatMemberOpts{
+		UntilDate: until.Unix(),
+	})
 	if restrictErr == nil {
 		mutedKey := fmt.Sprintf("muted:%d", user.Id)
 		pipe := db.Pipeline()
 		pipe.SAdd(ctxBg, mutedKey, chatID)
-		pipe.Expire(ctxBg, mutedKey, 7*24*time.Hour)
+		pipe.Expire(ctxBg, mutedKey, 2*muteDuration)
 		_, _ = pipe.Exec(ctxBg)
 	}
 	warnKey := fmt.Sprintf("warn:%d:%d", chatID, user.Id)
 	if ok, _ := db.SetNX(ctxBg, warnKey, "1", warnCooldown).Result(); ok {
 		mention := fmt.Sprintf(`<a href="tg://user?id=%d">%s</a>`, user.Id, html.EscapeString(user.FirstName))
+		chanLink := fmt.Sprintf(`<a href="%s">our channel</a>`, html.EscapeString(cfg.InviteLink))
 		var text string
 		if restrictErr == nil {
-			text = fmt.Sprintf("🚫 %s, you have been muted until you join <b>%s</b>.", mention, html.EscapeString(cfg.ChannelTitle))
+			text = fmt.Sprintf(
+				"%s [<code>%d</code>] to be accepted in the group, please subscribe to %s. Once joined, click the button below.\n\nAction: Muted 🔇 until <b>%s</b>.",
+				mention, user.Id, chanLink, until.Format("02/01/2006 15:04:05"),
+			)
 		} else {
-			text = fmt.Sprintf("🚫 %s, you must join <b>%s</b> before sending messages here.", mention, html.EscapeString(cfg.ChannelTitle))
+			text = fmt.Sprintf(
+				"%s [<code>%d</code>] to be accepted in the group, please subscribe to %s. Once joined, click the button below.",
+				mention, user.Id, chanLink,
+			)
 		}
 		sent, err := b.SendMessage(chatID, text, &gotgbot.SendMessageOpts{
-			ParseMode: "HTML",
+			ParseMode:          "HTML",
+			LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
 			ReplyMarkup: gotgbot.InlineKeyboardMarkup{
 				InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
-					{{Text: "📢 Join Channel", Url: cfg.InviteLink}},
+					{{Text: "📣 Subscribe to channel", Url: cfg.InviteLink}},
+					{{Text: "✅ OK | I subscribed", CallbackData: fmt.Sprintf("chk:%d", user.Id)}},
 				},
 			},
 		})
 		if err == nil && sent != nil {
 			if restrictErr == nil {
-				_ = db.Set(ctxBg, fmt.Sprintf("msg:%d:%d", user.Id, chatID), sent.MessageId, 10*time.Minute).Err()
+				msgVal := fmt.Sprintf("%d|%s", sent.MessageId, user.FirstName)
+				_ = db.Set(ctxBg, fmt.Sprintf("msg:%d:%d", user.Id, chatID), msgVal, 2*muteDuration).Err()
+				time.AfterFunc(muteDuration, func() {
+					_ = db.SRem(ctxBg, fmt.Sprintf("muted:%d", user.Id), chatID).Err()
+					unmuteUser(b, chatID, user.Id, "Unmuted automatically after 1 minute.")
+				})
 			} else {
 				go func(cID, mID int64) {
 					time.Sleep(warnCooldown)
@@ -168,7 +197,18 @@ func muteAndPrompt(b *gotgbot.Bot, chatID int64, user *gotgbot.User, cfg *ForceC
 	}
 }
 
-func unmuteUser(b *gotgbot.Bot, groupID, userID int64) {
+func unmuteUser(b *gotgbot.Bot, groupID, userID int64, reason string) {
+	msgKey := fmt.Sprintf("msg:%d:%d", userID, groupID)
+	pipe := db.Pipeline()
+	getCmd := pipe.Get(ctxBg, msgKey)
+	pipe.Del(ctxBg, msgKey, fmt.Sprintf("warn:%d:%d", groupID, userID))
+	_, _ = pipe.Exec(ctxBg)
+
+	msgData, err := getCmd.Result()
+	if err != nil {
+		return
+	}
+
 	perms := gotgbot.ChatPermissions{
 		CanSendMessages:       true,
 		CanSendAudios:         true,
@@ -186,16 +226,60 @@ func unmuteUser(b *gotgbot.Bot, groupID, userID int64) {
 		perms = *chat.Permissions
 	}
 	_, _ = b.RestrictChatMember(groupID, userID, perms, nil)
-	msgKey := fmt.Sprintf("msg:%d:%d", userID, groupID)
-	pipe := db.Pipeline()
-	getCmd := pipe.Get(ctxBg, msgKey)
-	pipe.Del(ctxBg, msgKey, fmt.Sprintf("warn:%d:%d", groupID, userID))
-	_, _ = pipe.Exec(ctxBg)
-	if msgIDStr, err := getCmd.Result(); err == nil {
-		if msgID, err := strconv.ParseInt(msgIDStr, 10, 64); err == nil && msgID > 0 {
-			_, _ = b.DeleteMessage(groupID, msgID, nil)
-		}
+
+	parts := strings.SplitN(msgData, "|", 2)
+	msgID, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || msgID <= 0 {
+		return
 	}
+	firstName := "User"
+	if len(parts) == 2 && parts[1] != "" {
+		firstName = parts[1]
+	}
+	mention := fmt.Sprintf(`<a href="tg://user?id=%d">%s</a>`, userID, html.EscapeString(firstName))
+	editedText := fmt.Sprintf("✅ %s [<code>%d</code>] — %s", mention, userID, html.EscapeString(reason))
+	_, _, _ = b.EditMessageText(&gotgbot.EditMessageTextOpts{
+		ChatId:             groupID,
+		MessageId:          msgID,
+		Text:               editedText,
+		ParseMode:          "HTML",
+		LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
+		ReplyMarkup:        gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{}},
+	})
+}
+
+func onCheckCallback(b *gotgbot.Bot, ctx *ext.Context) error {
+	cb := ctx.CallbackQuery
+	if cb == nil || cb.Message == nil {
+		return ext.EndGroups
+	}
+	targetID, err := strconv.ParseInt(strings.TrimPrefix(cb.Data, "chk:"), 10, 64)
+	if err != nil {
+		_, _ = cb.Answer(b, nil)
+		return ext.EndGroups
+	}
+	if cb.From.Id != targetID && !isAuthorized(cb.From.Id) {
+		_, _ = cb.Answer(b, &gotgbot.AnswerCallbackQueryOpts{
+			Text:      "⚠️ This button is only for the muted user.",
+			ShowAlert: true,
+		})
+		return ext.EndGroups
+	}
+	cfg := activeForce.Load()
+	if cfg != nil && !checkSubscription(b, cfg.ChannelID, targetID, true) {
+		_, _ = cb.Answer(b, &gotgbot.AnswerCallbackQueryOpts{
+			Text:      "❌ You have not subscribed to the channel yet! Please join first.",
+			ShowAlert: true,
+		})
+		return ext.EndGroups
+	}
+	chatID := cb.Message.GetChat().Id
+	_ = db.SRem(ctxBg, fmt.Sprintf("muted:%d", targetID), chatID).Err()
+	unmuteUser(b, chatID, targetID, "Subscription verified! Unmuted.")
+	_, _ = cb.Answer(b, &gotgbot.AnswerCallbackQueryOpts{
+		Text: "✅ Verified! You have been unmuted.",
+	})
+	return ext.EndGroups
 }
 
 func onChatJoinRequest(b *gotgbot.Bot, ctx *ext.Context) error {
@@ -215,12 +299,12 @@ func onChatJoinRequest(b *gotgbot.Bot, ctx *ext.Context) error {
 	mutedKey := fmt.Sprintf("muted:%d", userID)
 	if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
 		_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, userID), "1", cacheTTL).Err()
+		_ = db.Del(ctxBg, mutedKey).Err()
 		for _, gStr := range groups {
 			if gID, err := strconv.ParseInt(gStr, 10, 64); err == nil {
-				unmuteUser(b, gID, userID)
+				unmuteUser(b, gID, userID, "Join request received! Unmuted.")
 			}
 		}
-		_ = db.Del(ctxBg, mutedKey).Err()
 	}
 	return ext.EndGroups
 }
@@ -246,12 +330,12 @@ func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
 			mutedKey := fmt.Sprintf("muted:%d", user.Id)
 			if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
 				_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id), "1", cacheTTL).Err()
+				_ = db.Del(ctxBg, mutedKey).Err()
 				for _, gStr := range groups {
 					if gID, err := strconv.ParseInt(gStr, 10, 64); err == nil {
-						unmuteUser(b, gID, user.Id)
+						unmuteUser(b, gID, user.Id, "Subscription verified! Unmuted.")
 					}
 				}
-				_ = db.Del(ctxBg, mutedKey).Err()
 			}
 		} else if wasMember && !nowMember {
 			_ = db.Del(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id), fmt.Sprintf("req:%d:%d", cfg.ChannelID, user.Id)).Err()
@@ -539,6 +623,7 @@ func main() {
 		},
 		MaxRoutines: -1,
 	})
+	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("chk:"), onCheckCallback))
 	dispatcher.AddHandler(handlers.NewChatJoinRequest(nil, onChatJoinRequest))
 	dispatcher.AddHandler(handlers.NewChatMember(nil, onChatMember))
 	dispatcher.AddHandler(handlers.NewCommand("start", startCmd))
@@ -558,7 +643,7 @@ func main() {
 			RequestOpts: &gotgbot.RequestOpts{
 				Timeout: 10 * time.Second,
 			},
-			AllowedUpdates: []string{"message", "chat_member", "chat_join_request"},
+			AllowedUpdates: []string{"message", "callback_query", "chat_member", "chat_join_request"},
 		},
 	}); err != nil {
 		log.Fatalln(err.Error())
