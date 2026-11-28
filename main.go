@@ -2,44 +2,410 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"html"
 	"log"
 	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers"
-	"github.com/amarnathcjd/gogram/telegram"
+	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers/filters/message"
 	"github.com/redis/go-redis/v9"
 )
 
-var (
-	pbot *telegram.Client
-	db   *redis.Client
-	cotx = context.Background()
+const (
+	botToken             = "8248381500:AAGyLryJeLCQ_57fVxPtdVi4CY9y6alOQJk"
+	redisURL             = "redis://DCY23mcS0bZOQ0zY0jeil6T1@cmx0ium8f000hp69qu76wgy48:6379/"
+	ownerID        int64 = 6554431213
+	defaultAdminID int64 = 1594433798
+	cacheTTL             = 45 * time.Second
+	warnCooldown         = 15 * time.Second
 )
 
-func handleIfFlood(err error) bool {
-	wait := telegram.GetFloodWait(err)
-	if wait <= 0 {
-		return false
-	}
-	if wait > 10 {
-		return false
-	}
-	log.Println("flood wait ", wait, "(s), waiting ...")
-	time.Sleep(time.Duration(wait+1) * time.Second)
-	return true
+type ForceConfig struct {
+	ChannelID    int64
+	ChannelTitle string
+	InviteLink   string
 }
 
-func start(b *gotgbot.Bot, ctx *ext.Context) error {
-	msg := ctx.EffectiveMessage
-	_, _ = msg.Reply(b, "I'm alive!", nil)
+var (
+	db          *redis.Client
+	ctxBg       = context.Background()
+	activeForce atomic.Pointer[ForceConfig]
+)
+
+func loadConfig() {
+	res, err := db.HGetAll(ctxBg, "config").Result()
+	if err != nil || len(res) == 0 {
+		return
+	}
+	chID, err := strconv.ParseInt(res["id"], 10, 64)
+	if err != nil || chID == 0 {
+		return
+	}
+	activeForce.Store(&ForceConfig{
+		ChannelID:    chID,
+		ChannelTitle: res["title"],
+		InviteLink:   res["link"],
+	})
+}
+
+func isAuthorized(userID int64) bool {
+	if userID == ownerID {
+		return true
+	}
+	ok, err := db.SIsMember(ctxBg, "admins", userID).Result()
+	return err == nil && ok
+}
+
+func isMemberStatus(member gotgbot.ChatMember) bool {
+	switch m := member.(type) {
+	case gotgbot.ChatMemberMember, gotgbot.ChatMemberAdministrator, gotgbot.ChatMemberOwner:
+		return true
+	case gotgbot.ChatMemberRestricted:
+		return m.IsMember
+	default:
+		return false
+	}
+}
+
+func verifyBotAdmin(b *gotgbot.Bot, channelID int64) (string, bool) {
+	chat, err := b.GetChat(channelID, nil)
+	if err != nil {
+		return "", false
+	}
+	member, err := b.GetChatMember(channelID, b.Id, nil)
+	if err != nil {
+		return chat.Title, false
+	}
+	status := member.GetStatus()
+	return chat.Title, status == "administrator" || status == "creator"
+}
+
+func isSubscribed(b *gotgbot.Bot, channelID, userID int64) bool {
+	key := fmt.Sprintf("sub:%d:%d", channelID, userID)
+	if val, err := db.Get(ctxBg, key).Result(); err == nil {
+		return val == "1"
+	}
+	member, err := b.GetChatMember(channelID, userID, nil)
+	if err != nil {
+		return true
+	}
+	ok := isMemberStatus(member)
+	val := "0"
+	if ok {
+		val = "1"
+	}
+	_ = db.Set(ctxBg, key, val, cacheTTL).Err()
+	return ok
+}
+
+func muteAndPrompt(b *gotgbot.Bot, chatID int64, user *gotgbot.User, cfg *ForceConfig) {
+	_, _ = b.RestrictChatMember(chatID, user.Id, gotgbot.ChatPermissions{}, nil)
+	mutedKey := fmt.Sprintf("muted:%d:%d", cfg.ChannelID, user.Id)
+	_ = db.SAdd(ctxBg, mutedKey, chatID).Err()
+	_ = db.Expire(ctxBg, mutedKey, 7*24*time.Hour).Err()
+	warnKey := fmt.Sprintf("warn:%d:%d", chatID, user.Id)
+	if ok, _ := db.SetNX(ctxBg, warnKey, "1", warnCooldown).Result(); ok {
+		mention := fmt.Sprintf(`<a href="tg://user?id=%d">%s</a>`, user.Id, html.EscapeString(user.FirstName))
+		text := fmt.Sprintf("🚫 %s, you have been muted until you join <b>%s</b>.", mention, html.EscapeString(cfg.ChannelTitle))
+		sent, err := b.SendMessage(chatID, text, &gotgbot.SendMessageOpts{
+			ParseMode: "HTML",
+			ReplyMarkup: gotgbot.InlineKeyboardMarkup{
+				InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
+					{{Text: "📢 Join Channel", Url: cfg.InviteLink}},
+				},
+			},
+		})
+		if err == nil && sent != nil {
+			_ = db.Set(ctxBg, fmt.Sprintf("msg:%d:%d:%d", cfg.ChannelID, user.Id, chatID), sent.MessageId, 10*time.Minute).Err()
+		}
+	}
+}
+
+func unmuteUser(b *gotgbot.Bot, groupID, channelID, userID int64) {
+	perms := gotgbot.ChatPermissions{
+		CanSendMessages:       true,
+		CanSendAudios:         true,
+		CanSendDocuments:      true,
+		CanSendPhotos:         true,
+		CanSendVideos:         true,
+		CanSendVideoNotes:     true,
+		CanSendVoiceNotes:     true,
+		CanSendPolls:          true,
+		CanSendOtherMessages:  true,
+		CanAddWebPagePreviews: true,
+		CanInviteUsers:        true,
+	}
+	if chat, err := b.GetChat(groupID, nil); err == nil && chat.Permissions != nil {
+		perms = *chat.Permissions
+	}
+	_, _ = b.RestrictChatMember(groupID, userID, perms, nil)
+	if msgIDStr, err := db.GetDel(ctxBg, fmt.Sprintf("msg:%d:%d:%d", channelID, userID, groupID)).Result(); err == nil {
+		if msgID, err := strconv.ParseInt(msgIDStr, 10, 64); err == nil && msgID > 0 {
+			_, _ = b.DeleteMessage(groupID, msgID, nil)
+		}
+	}
+	_ = db.Del(ctxBg, fmt.Sprintf("warn:%d:%d", groupID, userID)).Err()
+}
+
+func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
+	upd := ctx.ChatMember
+	if upd == nil {
+		return ext.EndGroups
+	}
+	cfg := activeForce.Load()
+	if cfg == nil {
+		return ext.EndGroups
+	}
+	user := upd.NewChatMember.GetUser()
+	if user.IsBot || isAuthorized(user.Id) {
+		return ext.EndGroups
+	}
+	wasMember := isMemberStatus(upd.OldChatMember)
+	nowMember := isMemberStatus(upd.NewChatMember)
+	if upd.Chat.Id == cfg.ChannelID {
+		subKey := fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id)
+		if !wasMember && nowMember {
+			_ = db.Set(ctxBg, subKey, "1", cacheTTL).Err()
+			mutedKey := fmt.Sprintf("muted:%d:%d", cfg.ChannelID, user.Id)
+			if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
+				for _, gStr := range groups {
+					if gID, err := strconv.ParseInt(gStr, 10, 64); err == nil {
+						unmuteUser(b, gID, cfg.ChannelID, user.Id)
+					}
+				}
+				_ = db.Del(ctxBg, mutedKey).Err()
+			}
+		} else if wasMember && !nowMember {
+			_ = db.Set(ctxBg, subKey, "0", cacheTTL).Err()
+		}
+		return ext.EndGroups
+	}
+	if (upd.Chat.Type == "group" || upd.Chat.Type == "supergroup") && !wasMember && nowMember {
+		if !isSubscribed(b, cfg.ChannelID, user.Id) {
+			muteAndPrompt(b, upd.Chat.Id, &user, cfg)
+		}
+	}
 	return ext.EndGroups
 }
 
-func callrestarter() {
+func enforceGroupSub(b *gotgbot.Bot, ctx *ext.Context) error {
+	msg := ctx.EffectiveMessage
+	chat := ctx.EffectiveChat
+	if msg == nil || chat == nil || (chat.Type != "group" && chat.Type != "supergroup") {
+		return ext.EndGroups
+	}
+	if msg.From == nil || msg.From.IsBot || msg.SenderChat != nil || isAuthorized(msg.From.Id) {
+		return ext.EndGroups
+	}
+	cfg := activeForce.Load()
+	if cfg == nil || isSubscribed(b, cfg.ChannelID, msg.From.Id) {
+		return ext.EndGroups
+	}
+	_, _ = msg.Delete(b, nil)
+	muteAndPrompt(b, chat.Id, msg.From, cfg)
+	return ext.EndGroups
+}
+
+func startCmd(b *gotgbot.Bot, ctx *ext.Context) error {
+	msg := ctx.EffectiveMessage
+	if msg.From == nil || !isAuthorized(msg.From.Id) {
+		if cfg := activeForce.Load(); cfg != nil && cfg.InviteLink != "" {
+			_, _ = msg.Reply(b, "🛡️ You must join our required channel to participate in protected groups.", &gotgbot.SendMessageOpts{
+				ReplyMarkup: gotgbot.InlineKeyboardMarkup{
+					InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
+						{{Text: "📢 Join Channel", Url: cfg.InviteLink}},
+					},
+				},
+			})
+			return ext.EndGroups
+		}
+		_, _ = msg.Reply(b, "I'm alive!", nil)
+		return ext.EndGroups
+	}
+	text := "👮 Force Subscribe Bot - Admin Panel\n\n" +
+		"Available Commands:\n" +
+		"- /setforce <channel_id> <link> - Change required channel & invite link\n" +
+		"- /getforce - View current channel & link\n" +
+		"- /admins - View admins list"
+
+	_, _ = msg.Reply(b, text, nil)
+	return ext.EndGroups
+}
+
+func setForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
+	msg := ctx.EffectiveMessage
+	if msg.From == nil || !isAuthorized(msg.From.Id) {
+		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can change force subscribe settings.", nil)
+		return ext.EndGroups
+	}
+	args := ctx.Args()[1:]
+	if len(args) != 2 {
+		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage:\n/setforce <channel_id> <link>\n\nExample:\n/setforce -1002350110254 https://t.me/+Jk1KBXbFRI81ZjJl", nil)
+		return ext.EndGroups
+	}
+	channelID, err := strconv.ParseInt(args[0], 10, 64)
+	link := args[1]
+	if err != nil || channelID >= 0 || (!strings.HasPrefix(link, "https://") && !strings.HasPrefix(link, "http://")) {
+		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage:\n/setforce <channel_id> <link>\n\nExample:\n/setforce -1002350110254 https://t.me/+Jk1KBXbFRI81ZjJl", nil)
+		return ext.EndGroups
+	}
+	title, isAdmin := verifyBotAdmin(b, channelID)
+	if title == "" {
+		_, _ = msg.Reply(b, "❌ Error: Unable to access channel. Make sure the channel ID is valid and the bot is added to it.", nil)
+		return ext.EndGroups
+	}
+	if !isAdmin {
+		_, _ = msg.Reply(b, fmt.Sprintf("⚠️ Bot is not an administrator in %s (%d). Promote the bot first.", title, channelID), nil)
+		return ext.EndGroups
+	}
+	if err = db.HSet(ctxBg, "config", map[string]any{
+		"id":    channelID,
+		"title": title,
+		"link":  link,
+	}).Err(); err != nil {
+		_, _ = msg.Reply(b, "❌ Database error while saving settings.", nil)
+		return ext.EndGroups
+	}
+	activeForce.Store(&ForceConfig{
+		ChannelID:    channelID,
+		ChannelTitle: title,
+		InviteLink:   link,
+	})
+	reply := fmt.Sprintf(
+		"✅ Force Subscribe Settings Updated!\n\n"+
+			"📢 Channel: %s (%d)\n"+
+			"🔗 Subscribe Link: %s\n"+
+			"🛡️ Bot Admin Status: Verified Administrator ✅\n\n"+
+			"All new messages in protected groups will now require membership in this channel.",
+		title, channelID, link,
+	)
+	_, _ = msg.Reply(b, reply, &gotgbot.SendMessageOpts{
+		LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
+	})
+	return ext.EndGroups
+}
+
+func getForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
+	msg := ctx.EffectiveMessage
+	if msg.From == nil || !isAuthorized(msg.From.Id) {
+		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can view force subscribe settings.", nil)
+		return ext.EndGroups
+	}
+	cfg := activeForce.Load()
+	if cfg == nil {
+		_, _ = msg.Reply(b, "ℹ️ No Force Subscribe channel is currently configured.\nUse /setforce <channel_id> <link> to set one.", nil)
+		return ext.EndGroups
+	}
+	liveTitle, isAdmin := verifyBotAdmin(b, cfg.ChannelID)
+	if liveTitle != "" && liveTitle != cfg.ChannelTitle {
+		cfg = &ForceConfig{
+			ChannelID:    cfg.ChannelID,
+			ChannelTitle: liveTitle,
+			InviteLink:   cfg.InviteLink,
+		}
+		activeForce.Store(cfg)
+		_ = db.HSet(ctxBg, "config", "title", liveTitle).Err()
+	}
+	statusText := "Verified Administrator ✅"
+	if !isAdmin {
+		statusText = "Not Administrator ⚠️"
+	}
+	reply := fmt.Sprintf(
+		"📢 Current Force Subscribe Settings:\n\n"+
+			"- Required Channel: %s %d\n"+
+			"- Subscribe Link: %s\n"+
+			"- Bot Channel Status: %s",
+		cfg.ChannelTitle, cfg.ChannelID, cfg.InviteLink, statusText,
+	)
+	_, _ = msg.Reply(b, reply, &gotgbot.SendMessageOpts{
+		LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
+	})
+	return ext.EndGroups
+}
+
+func adminsCmd(b *gotgbot.Bot, ctx *ext.Context) error {
+	msg := ctx.EffectiveMessage
+	if msg.From == nil || !isAuthorized(msg.From.Id) {
+		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can view the admins list.", nil)
+		return ext.EndGroups
+	}
+	members, err := db.SMembers(ctxBg, "admins").Result()
+	if err != nil {
+		_, _ = msg.Reply(b, "❌ Failed to fetch admins from database.", nil)
+		return ext.EndGroups
+	}
+	var sb strings.Builder
+	_, _ = fmt.Fprintf(&sb, "👑 Bot Owner:\n- %d\n\n👮 Bot Admins (%d):", ownerID, len(members))
+	for i, idStr := range members {
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		name := "Admin"
+		if chat, err := b.GetChat(id, nil); err == nil {
+			if fullName := strings.TrimSpace(chat.FirstName + " " + chat.LastName); fullName != "" {
+				name = fullName
+			} else if chat.Username != "" {
+				name = "@" + chat.Username
+			}
+		}
+		_, _ = fmt.Fprintf(&sb, "\n%d. %s (%d)", i+1, name, id)
+	}
+	_, _ = msg.Reply(b, sb.String(), nil)
+	return ext.EndGroups
+}
+
+func addAdminCmd(b *gotgbot.Bot, ctx *ext.Context) error {
+	msg := ctx.EffectiveMessage
+	if msg.From == nil || msg.From.Id != ownerID {
+		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner can add admins.", nil)
+		return ext.EndGroups
+	}
+	args := ctx.Args()[1:]
+	if len(args) != 1 {
+		_, _ = msg.Reply(b, "Usage: /addadmin <user_id>", nil)
+		return ext.EndGroups
+	}
+	targetID, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil {
+		_, _ = msg.Reply(b, "⚠️ Invalid user ID.", nil)
+		return ext.EndGroups
+	}
+	_ = db.SAdd(ctxBg, "admins", targetID).Err()
+	_, _ = msg.Reply(b, fmt.Sprintf("✅ Added %d to Bot Admins.", targetID), nil)
+	return ext.EndGroups
+}
+
+func delAdminCmd(b *gotgbot.Bot, ctx *ext.Context) error {
+	msg := ctx.EffectiveMessage
+	if msg.From == nil || msg.From.Id != ownerID {
+		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner can remove admins.", nil)
+		return ext.EndGroups
+	}
+	args := ctx.Args()[1:]
+	if len(args) != 1 {
+		_, _ = msg.Reply(b, "Usage: /deladmin <user_id>", nil)
+		return ext.EndGroups
+	}
+	targetID, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil {
+		_, _ = msg.Reply(b, "⚠️ Invalid user ID.", nil)
+		return ext.EndGroups
+	}
+	_ = db.SRem(ctxBg, "admins", targetID).Err()
+	_, _ = msg.Reply(b, fmt.Sprintf("✅ Removed %d from Bot Admins.", targetID), nil)
+	return ext.EndGroups
+}
+
+func callRestarter() {
 	self, err := os.Executable()
 	if err != nil {
 		log.Println(err.Error())
@@ -48,63 +414,65 @@ func callrestarter() {
 	_ = syscall.Exec(self, os.Args, os.Environ())
 }
 
-func restart(b *gotgbot.Bot, ctx *ext.Context) error {
+func restartCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg.From == nil || !isAuthorized(msg.From.Id) {
+		_, _ = msg.Reply(b, "❌ Access Denied.", nil)
+		return ext.EndGroups
+	}
 	_, _ = msg.Reply(b, "Restarting ...", nil)
-	callrestarter()
+	callRestarter()
 	return ext.EndGroups
 }
 
 func main() {
-	token := os.Getenv("TOKEN")
-	if token == "" {
-		token = ""
-	}
-	opt, err := redis.ParseURL("")
+	opt, err := redis.ParseURL(redisURL)
 	if err != nil {
 		log.Fatal(err.Error())
 	}
 	db = redis.NewClient(opt)
-	if err = db.Ping(cotx).Err(); err != nil {
+	if err = db.Ping(ctxBg).Err(); err != nil {
 		log.Fatal(err.Error())
 	}
-	defer func(db *redis.Client) { _ = db.Close() }(db)
-	b, err := gotgbot.NewBot(token, nil)
+	defer func() { _ = db.Close() }()
+	if exists, _ := db.Exists(ctxBg, "admins").Result(); exists == 0 {
+		_ = db.SAdd(ctxBg, "admins", defaultAdminID).Err()
+	}
+	loadConfig()
+	b, err := gotgbot.NewBot(botToken, nil)
 	if err != nil {
 		log.Fatalln(err.Error())
 	}
-	pbot, err = telegram.NewClient(telegram.ClientConfig{AppID: 6, AppHash: "eb06d4abfb49dc3eeb1aeb98ae0f581e", LogLevel: telegram.LogWarn, Session: "pbot.session", FloodHandler: handleIfFlood})
-	if err != nil {
-		log.Fatal(err)
-	}
-	pbot.Log.SetColor(false)
-	if err = pbot.LoginBot(token); err != nil {
-		log.Fatal(err)
-	}
 	dispatcher := ext.NewDispatcher(&ext.DispatcherOpts{
 		Error: func(b *gotgbot.Bot, ctx *ext.Context, err error) ext.DispatcherAction {
-			log.Println("an error occurred while handling update:", err.Error())
+			log.Println("update error:", err.Error())
 			return ext.DispatcherActionNoop
 		},
 		MaxRoutines: -1,
 	})
+	dispatcher.AddHandler(handlers.NewChatMember(nil, onChatMember))
+	dispatcher.AddHandler(handlers.NewCommand("start", startCmd))
+	dispatcher.AddHandler(handlers.NewCommand("setforce", setForceCmd))
+	dispatcher.AddHandler(handlers.NewCommand("getforce", getForceCmd))
+	dispatcher.AddHandler(handlers.NewCommand("admins", adminsCmd))
+	dispatcher.AddHandler(handlers.NewCommand("addadmin", addAdminCmd))
+	dispatcher.AddHandler(handlers.NewCommand("deladmin", delAdminCmd))
+	dispatcher.AddHandler(handlers.NewCommand("restart", restartCmd))
+	dispatcher.AddHandler(handlers.NewMessage(message.All, enforceGroupSub))
 	updater := ext.NewUpdater(dispatcher, nil)
-	dispatcher.AddHandler(handlers.NewCommand("start", start))
-	dispatcher.AddHandler(handlers.NewCommand("restart", restart))
 	if err = updater.StartPolling(b, &ext.PollingOpts{
 		DropPendingUpdates:    true,
 		EnableWebhookDeletion: true,
 		GetUpdatesOpts: &gotgbot.GetUpdatesOpts{
 			Timeout: 9,
 			RequestOpts: &gotgbot.RequestOpts{
-				Timeout: time.Second * 10,
+				Timeout: 10 * time.Second,
 			},
-			AllowedUpdates: []string{"message"},
+			AllowedUpdates: []string{"message", "chat_member"},
 		},
 	}); err != nil {
 		log.Fatalln(err.Error())
 	}
-	log.Println(b.User.FirstName, " has been started!")
+	log.Println(b.User.FirstName, "has been started!")
 	updater.Idle()
-	_ = pbot.Stop()
 }
