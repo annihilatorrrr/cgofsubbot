@@ -64,6 +64,25 @@ func isAuthorized(userID int64) bool {
 	return err == nil && ok
 }
 
+func isGroupAdmin(b *gotgbot.Bot, chatID, userID int64) bool {
+	key := fmt.Sprintf("gadmin:%d:%d", chatID, userID)
+	if val, err := db.Get(ctxBg, key).Result(); err == nil {
+		return val == "1"
+	}
+	member, err := b.GetChatMember(chatID, userID, nil)
+	if err != nil {
+		return false
+	}
+	status := member.GetStatus()
+	ok := status == "administrator" || status == "creator"
+	val := "0"
+	if ok {
+		val = "1"
+	}
+	_ = db.Set(ctxBg, key, val, cacheTTL).Err()
+	return ok
+}
+
 func isMemberStatus(member gotgbot.ChatMember) bool {
 	switch m := member.(type) {
 	case gotgbot.ChatMemberMember, gotgbot.ChatMemberAdministrator, gotgbot.ChatMemberOwner:
@@ -107,14 +126,23 @@ func isSubscribed(b *gotgbot.Bot, channelID, userID int64) bool {
 }
 
 func muteAndPrompt(b *gotgbot.Bot, chatID int64, user *gotgbot.User, cfg *ForceConfig) {
-	_, _ = b.RestrictChatMember(chatID, user.Id, gotgbot.ChatPermissions{}, nil)
-	mutedKey := fmt.Sprintf("muted:%d:%d", cfg.ChannelID, user.Id)
-	_ = db.SAdd(ctxBg, mutedKey, chatID).Err()
-	_ = db.Expire(ctxBg, mutedKey, 7*24*time.Hour).Err()
+	_, restrictErr := b.RestrictChatMember(chatID, user.Id, gotgbot.ChatPermissions{}, nil)
+	if restrictErr == nil {
+		mutedKey := fmt.Sprintf("muted:%d", user.Id)
+		pipe := db.Pipeline()
+		pipe.SAdd(ctxBg, mutedKey, chatID)
+		pipe.Expire(ctxBg, mutedKey, 7*24*time.Hour)
+		_, _ = pipe.Exec(ctxBg)
+	}
 	warnKey := fmt.Sprintf("warn:%d:%d", chatID, user.Id)
 	if ok, _ := db.SetNX(ctxBg, warnKey, "1", warnCooldown).Result(); ok {
 		mention := fmt.Sprintf(`<a href="tg://user?id=%d">%s</a>`, user.Id, html.EscapeString(user.FirstName))
-		text := fmt.Sprintf("🚫 %s, you have been muted until you join <b>%s</b>.", mention, html.EscapeString(cfg.ChannelTitle))
+		var text string
+		if restrictErr == nil {
+			text = fmt.Sprintf("🚫 %s, you have been muted until you join <b>%s</b>.", mention, html.EscapeString(cfg.ChannelTitle))
+		} else {
+			text = fmt.Sprintf("🚫 %s, you must join <b>%s</b> before sending messages here.", mention, html.EscapeString(cfg.ChannelTitle))
+		}
 		sent, err := b.SendMessage(chatID, text, &gotgbot.SendMessageOpts{
 			ParseMode: "HTML",
 			ReplyMarkup: gotgbot.InlineKeyboardMarkup{
@@ -124,12 +152,19 @@ func muteAndPrompt(b *gotgbot.Bot, chatID int64, user *gotgbot.User, cfg *ForceC
 			},
 		})
 		if err == nil && sent != nil {
-			_ = db.Set(ctxBg, fmt.Sprintf("msg:%d:%d:%d", cfg.ChannelID, user.Id, chatID), sent.MessageId, 10*time.Minute).Err()
+			if restrictErr == nil {
+				_ = db.Set(ctxBg, fmt.Sprintf("msg:%d:%d", user.Id, chatID), sent.MessageId, 10*time.Minute).Err()
+			} else {
+				go func(cID, mID int64) {
+					time.Sleep(warnCooldown)
+					_, _ = b.DeleteMessage(cID, mID, nil)
+				}(chatID, sent.MessageId)
+			}
 		}
 	}
 }
 
-func unmuteUser(b *gotgbot.Bot, groupID, channelID, userID int64) {
+func unmuteUser(b *gotgbot.Bot, groupID, userID int64) {
 	perms := gotgbot.ChatPermissions{
 		CanSendMessages:       true,
 		CanSendAudios:         true,
@@ -147,12 +182,16 @@ func unmuteUser(b *gotgbot.Bot, groupID, channelID, userID int64) {
 		perms = *chat.Permissions
 	}
 	_, _ = b.RestrictChatMember(groupID, userID, perms, nil)
-	if msgIDStr, err := db.GetDel(ctxBg, fmt.Sprintf("msg:%d:%d:%d", channelID, userID, groupID)).Result(); err == nil {
+	msgKey := fmt.Sprintf("msg:%d:%d", userID, groupID)
+	pipe := db.Pipeline()
+	getCmd := pipe.Get(ctxBg, msgKey)
+	pipe.Del(ctxBg, msgKey, fmt.Sprintf("warn:%d:%d", groupID, userID))
+	_, _ = pipe.Exec(ctxBg)
+	if msgIDStr, err := getCmd.Result(); err == nil {
 		if msgID, err := strconv.ParseInt(msgIDStr, 10, 64); err == nil && msgID > 0 {
 			_, _ = b.DeleteMessage(groupID, msgID, nil)
 		}
 	}
-	_ = db.Del(ctxBg, fmt.Sprintf("warn:%d:%d", groupID, userID)).Err()
 }
 
 func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
@@ -165,33 +204,30 @@ func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
 		return ext.EndGroups
 	}
 	user := upd.NewChatMember.GetUser()
-	if user.IsBot || isAuthorized(user.Id) {
+	if user.IsBot {
 		return ext.EndGroups
 	}
-	wasMember := isMemberStatus(upd.OldChatMember)
-	nowMember := isMemberStatus(upd.NewChatMember)
 	if upd.Chat.Id == cfg.ChannelID {
-		subKey := fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id)
+		wasMember := isMemberStatus(upd.OldChatMember)
+		nowMember := isMemberStatus(upd.NewChatMember)
 		if !wasMember && nowMember {
-			_ = db.Set(ctxBg, subKey, "1", cacheTTL).Err()
-			mutedKey := fmt.Sprintf("muted:%d:%d", cfg.ChannelID, user.Id)
+			mutedKey := fmt.Sprintf("muted:%d", user.Id)
 			if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
+				_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id), "1", cacheTTL).Err()
 				for _, gStr := range groups {
 					if gID, err := strconv.ParseInt(gStr, 10, 64); err == nil {
-						unmuteUser(b, gID, cfg.ChannelID, user.Id)
+						unmuteUser(b, gID, user.Id)
 					}
 				}
 				_ = db.Del(ctxBg, mutedKey).Err()
 			}
 		} else if wasMember && !nowMember {
-			_ = db.Set(ctxBg, subKey, "0", cacheTTL).Err()
+			_ = db.Del(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id)).Err()
 		}
 		return ext.EndGroups
 	}
-	if (upd.Chat.Type == "group" || upd.Chat.Type == "supergroup") && !wasMember && nowMember {
-		if !isSubscribed(b, cfg.ChannelID, user.Id) {
-			muteAndPrompt(b, upd.Chat.Id, &user, cfg)
-		}
+	if upd.Chat.Type == "group" || upd.Chat.Type == "supergroup" {
+		_ = db.Del(ctxBg, fmt.Sprintf("gadmin:%d:%d", upd.Chat.Id, user.Id)).Err()
 	}
 	return ext.EndGroups
 }
@@ -202,7 +238,7 @@ func enforceGroupSub(b *gotgbot.Bot, ctx *ext.Context) error {
 	if msg == nil || chat == nil || (chat.Type != "group" && chat.Type != "supergroup") {
 		return ext.EndGroups
 	}
-	if msg.From == nil || msg.From.IsBot || msg.SenderChat != nil || isAuthorized(msg.From.Id) {
+	if msg.From == nil || msg.From.IsBot || msg.SenderChat != nil || isAuthorized(msg.From.Id) || isGroupAdmin(b, chat.Id, msg.From.Id) {
 		return ext.EndGroups
 	}
 	cfg := activeForce.Load()
@@ -216,6 +252,9 @@ func enforceGroupSub(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func startCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg == nil {
+		return ext.EndGroups
+	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
 		if cfg := activeForce.Load(); cfg != nil && cfg.InviteLink != "" {
 			_, _ = msg.Reply(b, "🛡️ You must join our required channel to participate in protected groups.", &gotgbot.SendMessageOpts{
@@ -242,17 +281,20 @@ func startCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func setForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg == nil {
+		return ext.EndGroups
+	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
 		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can change force subscribe settings.", nil)
 		return ext.EndGroups
 	}
-	args := ctx.Args()[1:]
-	if len(args) != 2 {
+	args := ctx.Args()
+	if len(args) != 3 {
 		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage:\n/setforce <channel_id> <link>\n\nExample:\n/setforce -1002350110254 https://t.me/+Jk1KBXbFRI81ZjJl", nil)
 		return ext.EndGroups
 	}
-	channelID, err := strconv.ParseInt(args[0], 10, 64)
-	link := args[1]
+	channelID, err := strconv.ParseInt(args[1], 10, 64)
+	link := args[2]
 	if err != nil || channelID >= 0 || (!strings.HasPrefix(link, "https://") && !strings.HasPrefix(link, "http://")) {
 		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage:\n/setforce <channel_id> <link>\n\nExample:\n/setforce -1002350110254 https://t.me/+Jk1KBXbFRI81ZjJl", nil)
 		return ext.EndGroups
@@ -295,6 +337,9 @@ func setForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func getForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg == nil {
+		return ext.EndGroups
+	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
 		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can view force subscribe settings.", nil)
 		return ext.EndGroups
@@ -333,6 +378,9 @@ func getForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func adminsCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg == nil {
+		return ext.EndGroups
+	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
 		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can view the admins list.", nil)
 		return ext.EndGroups
@@ -365,16 +413,19 @@ func adminsCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func addAdminCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg == nil {
+		return ext.EndGroups
+	}
 	if msg.From == nil || msg.From.Id != ownerID {
 		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner can add admins.", nil)
 		return ext.EndGroups
 	}
-	args := ctx.Args()[1:]
-	if len(args) != 1 {
+	args := ctx.Args()
+	if len(args) != 2 {
 		_, _ = msg.Reply(b, "Usage: /addadmin <user_id>", nil)
 		return ext.EndGroups
 	}
-	targetID, err := strconv.ParseInt(args[0], 10, 64)
+	targetID, err := strconv.ParseInt(args[1], 10, 64)
 	if err != nil {
 		_, _ = msg.Reply(b, "⚠️ Invalid user ID.", nil)
 		return ext.EndGroups
@@ -386,16 +437,19 @@ func addAdminCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func delAdminCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg == nil {
+		return ext.EndGroups
+	}
 	if msg.From == nil || msg.From.Id != ownerID {
 		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner can remove admins.", nil)
 		return ext.EndGroups
 	}
-	args := ctx.Args()[1:]
-	if len(args) != 1 {
+	args := ctx.Args()
+	if len(args) != 2 {
 		_, _ = msg.Reply(b, "Usage: /deladmin <user_id>", nil)
 		return ext.EndGroups
 	}
-	targetID, err := strconv.ParseInt(args[0], 10, 64)
+	targetID, err := strconv.ParseInt(args[1], 10, 64)
 	if err != nil {
 		_, _ = msg.Reply(b, "⚠️ Invalid user ID.", nil)
 		return ext.EndGroups
@@ -416,6 +470,9 @@ func callRestarter() {
 
 func restartCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
+	if msg == nil {
+		return ext.EndGroups
+	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
 		_, _ = msg.Reply(b, "❌ Access Denied.", nil)
 		return ext.EndGroups
@@ -430,6 +487,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err.Error())
 	}
+	opt.PoolSize = 10
+	opt.MinIdleConns = 2
 	db = redis.NewClient(opt)
 	if err = db.Ping(ctxBg).Err(); err != nil {
 		log.Fatal(err.Error())
