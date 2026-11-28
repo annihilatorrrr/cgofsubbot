@@ -112,6 +112,10 @@ func isSubscribed(b *gotgbot.Bot, channelID, userID int64) bool {
 	if val, err := db.Get(ctxBg, key).Result(); err == nil {
 		return val == "1"
 	}
+	if exists, err := db.Exists(ctxBg, fmt.Sprintf("req:%d:%d", channelID, userID)).Result(); err == nil && exists > 0 {
+		_ = db.Set(ctxBg, key, "1", cacheTTL).Err()
+		return true
+	}
 	member, err := b.GetChatMember(channelID, userID, nil)
 	if err != nil {
 		return true
@@ -194,6 +198,33 @@ func unmuteUser(b *gotgbot.Bot, groupID, userID int64) {
 	}
 }
 
+func onChatJoinRequest(b *gotgbot.Bot, ctx *ext.Context) error {
+	upd := ctx.ChatJoinRequest
+	if upd == nil {
+		return ext.EndGroups
+	}
+	cfg := activeForce.Load()
+	if cfg == nil || upd.Chat.Id != cfg.ChannelID {
+		return ext.EndGroups
+	}
+	userID := upd.From.Id
+	if upd.From.IsBot || isAuthorized(userID) {
+		return ext.EndGroups
+	}
+	_ = db.Set(ctxBg, fmt.Sprintf("req:%d:%d", cfg.ChannelID, userID), "1", 30*24*time.Hour).Err()
+	mutedKey := fmt.Sprintf("muted:%d", userID)
+	if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
+		_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, userID), "1", cacheTTL).Err()
+		for _, gStr := range groups {
+			if gID, err := strconv.ParseInt(gStr, 10, 64); err == nil {
+				unmuteUser(b, gID, userID)
+			}
+		}
+		_ = db.Del(ctxBg, mutedKey).Err()
+	}
+	return ext.EndGroups
+}
+
 func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
 	upd := ctx.ChatMember
 	if upd == nil {
@@ -211,6 +242,7 @@ func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
 		wasMember := isMemberStatus(upd.OldChatMember)
 		nowMember := isMemberStatus(upd.NewChatMember)
 		if !wasMember && nowMember {
+			_ = db.Del(ctxBg, fmt.Sprintf("req:%d:%d", cfg.ChannelID, user.Id)).Err()
 			mutedKey := fmt.Sprintf("muted:%d", user.Id)
 			if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
 				_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id), "1", cacheTTL).Err()
@@ -222,7 +254,7 @@ func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
 				_ = db.Del(ctxBg, mutedKey).Err()
 			}
 		} else if wasMember && !nowMember {
-			_ = db.Del(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id)).Err()
+			_ = db.Del(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id), fmt.Sprintf("req:%d:%d", cfg.ChannelID, user.Id)).Err()
 		}
 		return ext.EndGroups
 	}
@@ -509,6 +541,7 @@ func main() {
 		},
 		MaxRoutines: -1,
 	})
+	dispatcher.AddHandler(handlers.NewChatJoinRequest(nil, onChatJoinRequest))
 	dispatcher.AddHandler(handlers.NewChatMember(nil, onChatMember))
 	dispatcher.AddHandler(handlers.NewCommand("start", startCmd))
 	dispatcher.AddHandler(handlers.NewCommand("setforce", setForceCmd))
@@ -527,7 +560,7 @@ func main() {
 			RequestOpts: &gotgbot.RequestOpts{
 				Timeout: 10 * time.Second,
 			},
-			AllowedUpdates: []string{"message", "chat_member"},
+			AllowedUpdates: []string{"message", "chat_member", "chat_join_request"},
 		},
 	}); err != nil {
 		log.Fatalln(err.Error())
