@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"html"
 	"log"
-	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -30,100 +29,31 @@ const (
 )
 
 type ForceConfig struct {
-	GroupID      int64
 	ChannelID    int64
 	ChannelTitle string
 	InviteLink   string
 }
 
 var (
-	db           *redis.Client
-	ctxBg        = context.Background()
-	forceConfigs atomic.Pointer[map[int64]*ForceConfig]
+	db          *redis.Client
+	ctxBg       = context.Background()
+	activeForce atomic.Pointer[ForceConfig]
 )
 
-func loadConfigs() {
-	m := make(map[int64]*ForceConfig)
-	res, err := db.HGetAll(ctxBg, "cfgs").Result()
-	if err == nil {
-		for gStr, val := range res {
-			gID, err := strconv.ParseInt(gStr, 10, 64)
-			if err != nil || gID == 0 {
-				continue
-			}
-			parts := strings.SplitN(val, "|", 3)
-			if len(parts) != 3 {
-				continue
-			}
-			chID, err := strconv.ParseInt(parts[0], 10, 64)
-			if err != nil || chID == 0 {
-				continue
-			}
-			m[gID] = &ForceConfig{
-				GroupID:      gID,
-				ChannelID:    chID,
-				InviteLink:   parts[1],
-				ChannelTitle: parts[2],
-			}
-		}
+func loadConfig() {
+	res, err := db.HGetAll(ctxBg, "config").Result()
+	if err != nil || len(res) == 0 {
+		return
 	}
-	forceConfigs.Store(&m)
-}
-
-func getGroupConfig(groupID int64) *ForceConfig {
-	p := forceConfigs.Load()
-	if p == nil {
-		return nil
+	chID, err := strconv.ParseInt(res["id"], 10, 64)
+	if err != nil || chID == 0 {
+		return
 	}
-	return (*p)[groupID]
-}
-
-func hasChannel(channelID int64) bool {
-	p := forceConfigs.Load()
-	if p == nil {
-		return false
-	}
-	for _, cfg := range *p {
-		if cfg.ChannelID == channelID {
-			return true
-		}
-	}
-	return false
-}
-
-func setGroupConfig(cfg *ForceConfig) {
-	for {
-		oldPtr := forceConfigs.Load()
-		next := make(map[int64]*ForceConfig)
-		if oldPtr != nil {
-			maps.Copy(next, *oldPtr)
-		}
-		next[cfg.GroupID] = cfg
-		if forceConfigs.CompareAndSwap(oldPtr, &next) {
-			return
-		}
-	}
-}
-
-func deleteGroupConfig(groupID int64) {
-	for {
-		oldPtr := forceConfigs.Load()
-		if oldPtr == nil {
-			return
-		}
-		if _, exists := (*oldPtr)[groupID]; !exists {
-			return
-		}
-		next := make(map[int64]*ForceConfig, len(*oldPtr)-1)
-		for k, v := range *oldPtr {
-			if k != groupID {
-				next[k] = v
-			}
-		}
-		if forceConfigs.CompareAndSwap(oldPtr, &next) {
-			return
-		}
-	}
+	activeForce.Store(&ForceConfig{
+		ChannelID:    chID,
+		ChannelTitle: res["title"],
+		InviteLink:   res["link"],
+	})
 }
 
 func isAuthorized(userID int64) bool {
@@ -164,12 +94,12 @@ func isMemberStatus(member gotgbot.ChatMember) bool {
 	}
 }
 
-func verifyBotAdmin(b *gotgbot.Bot, chatID int64) (string, bool) {
-	chat, err := b.GetChat(chatID, nil)
+func verifyBotAdmin(b *gotgbot.Bot, channelID int64) (string, bool) {
+	chat, err := b.GetChat(channelID, nil)
 	if err != nil {
 		return "", false
 	}
-	member, err := b.GetChatMember(chatID, b.Id, nil)
+	member, err := b.GetChatMember(channelID, b.Id, nil)
 	if err != nil {
 		return chat.Title, false
 	}
@@ -202,7 +132,7 @@ func isSubscribed(b *gotgbot.Bot, channelID, userID int64) bool {
 func muteAndPrompt(b *gotgbot.Bot, chatID int64, user *gotgbot.User, cfg *ForceConfig) {
 	_, restrictErr := b.RestrictChatMember(chatID, user.Id, gotgbot.ChatPermissions{}, nil)
 	if restrictErr == nil {
-		mutedKey := fmt.Sprintf("muted:%d:%d", cfg.ChannelID, user.Id)
+		mutedKey := fmt.Sprintf("muted:%d", user.Id)
 		pipe := db.Pipeline()
 		pipe.SAdd(ctxBg, mutedKey, chatID)
 		pipe.Expire(ctxBg, mutedKey, 7*24*time.Hour)
@@ -268,10 +198,23 @@ func unmuteUser(b *gotgbot.Bot, groupID, userID int64) {
 	}
 }
 
-func unmuteForChannel(b *gotgbot.Bot, channelID, userID int64) {
-	mutedKey := fmt.Sprintf("muted:%d:%d", channelID, userID)
+func onChatJoinRequest(b *gotgbot.Bot, ctx *ext.Context) error {
+	upd := ctx.ChatJoinRequest
+	if upd == nil {
+		return ext.EndGroups
+	}
+	cfg := activeForce.Load()
+	if cfg == nil || upd.Chat.Id != cfg.ChannelID {
+		return ext.EndGroups
+	}
+	userID := upd.From.Id
+	if upd.From.IsBot || isAuthorized(userID) {
+		return ext.EndGroups
+	}
+	_ = db.Set(ctxBg, fmt.Sprintf("req:%d:%d", cfg.ChannelID, userID), "1", 30*24*time.Hour).Err()
+	mutedKey := fmt.Sprintf("muted:%d", userID)
 	if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
-		_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", channelID, userID), "1", cacheTTL).Err()
+		_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, userID), "1", cacheTTL).Err()
 		for _, gStr := range groups {
 			if gID, err := strconv.ParseInt(gStr, 10, 64); err == nil {
 				unmuteUser(b, gID, userID)
@@ -279,19 +222,6 @@ func unmuteForChannel(b *gotgbot.Bot, channelID, userID int64) {
 		}
 		_ = db.Del(ctxBg, mutedKey).Err()
 	}
-}
-
-func onChatJoinRequest(b *gotgbot.Bot, ctx *ext.Context) error {
-	upd := ctx.ChatJoinRequest
-	if upd == nil || !hasChannel(upd.Chat.Id) {
-		return ext.EndGroups
-	}
-	userID := upd.From.Id
-	if upd.From.IsBot || isAuthorized(userID) {
-		return ext.EndGroups
-	}
-	_ = db.Set(ctxBg, fmt.Sprintf("req:%d:%d", upd.Chat.Id, userID), "1", 30*24*time.Hour).Err()
-	unmuteForChannel(b, upd.Chat.Id, userID)
 	return ext.EndGroups
 }
 
@@ -300,24 +230,36 @@ func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
 	if upd == nil {
 		return ext.EndGroups
 	}
+	cfg := activeForce.Load()
+	if cfg == nil {
+		return ext.EndGroups
+	}
 	user := upd.NewChatMember.GetUser()
 	if user.IsBot {
 		return ext.EndGroups
 	}
-	chatID := upd.Chat.Id
-	if hasChannel(chatID) {
+	if upd.Chat.Id == cfg.ChannelID {
 		wasMember := isMemberStatus(upd.OldChatMember)
 		nowMember := isMemberStatus(upd.NewChatMember)
 		if !wasMember && nowMember {
-			_ = db.Del(ctxBg, fmt.Sprintf("req:%d:%d", chatID, user.Id)).Err()
-			unmuteForChannel(b, chatID, user.Id)
+			_ = db.Del(ctxBg, fmt.Sprintf("req:%d:%d", cfg.ChannelID, user.Id)).Err()
+			mutedKey := fmt.Sprintf("muted:%d", user.Id)
+			if groups, err := db.SMembers(ctxBg, mutedKey).Result(); err == nil && len(groups) > 0 {
+				_ = db.Set(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id), "1", cacheTTL).Err()
+				for _, gStr := range groups {
+					if gID, err := strconv.ParseInt(gStr, 10, 64); err == nil {
+						unmuteUser(b, gID, user.Id)
+					}
+				}
+				_ = db.Del(ctxBg, mutedKey).Err()
+			}
 		} else if wasMember && !nowMember {
-			_ = db.Del(ctxBg, fmt.Sprintf("sub:%d:%d", chatID, user.Id), fmt.Sprintf("req:%d:%d", chatID, user.Id)).Err()
+			_ = db.Del(ctxBg, fmt.Sprintf("sub:%d:%d", cfg.ChannelID, user.Id), fmt.Sprintf("req:%d:%d", cfg.ChannelID, user.Id)).Err()
 		}
 		return ext.EndGroups
 	}
-	if (upd.Chat.Type == "group" || upd.Chat.Type == "supergroup") && getGroupConfig(chatID) != nil {
-		_ = db.Del(ctxBg, fmt.Sprintf("gadmin:%d:%d", chatID, user.Id)).Err()
+	if upd.Chat.Type == "group" || upd.Chat.Type == "supergroup" {
+		_ = db.Del(ctxBg, fmt.Sprintf("gadmin:%d:%d", upd.Chat.Id, user.Id)).Err()
 	}
 	return ext.EndGroups
 }
@@ -328,14 +270,11 @@ func enforceGroupSub(b *gotgbot.Bot, ctx *ext.Context) error {
 	if msg == nil || chat == nil || (chat.Type != "group" && chat.Type != "supergroup") {
 		return ext.EndGroups
 	}
-	cfg := getGroupConfig(chat.Id)
-	if cfg == nil {
-		return ext.EndGroups
-	}
 	if msg.From == nil || msg.From.IsBot || msg.SenderChat != nil || isAuthorized(msg.From.Id) || isGroupAdmin(b, chat.Id, msg.From.Id) {
 		return ext.EndGroups
 	}
-	if isSubscribed(b, cfg.ChannelID, msg.From.Id) {
+	cfg := activeForce.Load()
+	if cfg == nil || isSubscribed(b, cfg.ChannelID, msg.From.Id) {
 		return ext.EndGroups
 	}
 	_, _ = msg.Delete(b, nil)
@@ -349,27 +288,23 @@ func startCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 		return ext.EndGroups
 	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
-		if ctx.EffectiveChat != nil && (ctx.EffectiveChat.Type == "group" || ctx.EffectiveChat.Type == "supergroup") {
-			if cfg := getGroupConfig(ctx.EffectiveChat.Id); cfg != nil && cfg.InviteLink != "" {
-				_, _ = msg.Reply(b, "🛡️ You must join our required channel to participate in this group.", &gotgbot.SendMessageOpts{
-					ReplyMarkup: gotgbot.InlineKeyboardMarkup{
-						InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
-							{{Text: "📢 Join Channel", Url: cfg.InviteLink}},
-						},
+		if cfg := activeForce.Load(); cfg != nil && cfg.InviteLink != "" {
+			_, _ = msg.Reply(b, "🛡️ You must join our required channel to participate in protected groups.", &gotgbot.SendMessageOpts{
+				ReplyMarkup: gotgbot.InlineKeyboardMarkup{
+					InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
+						{{Text: "📢 Join Channel", Url: cfg.InviteLink}},
 					},
-				})
-				return ext.EndGroups
-			}
+				},
+			})
+			return ext.EndGroups
 		}
 		_, _ = msg.Reply(b, "I'm alive!", nil)
 		return ext.EndGroups
 	}
 	text := "👮 Force Subscribe Bot - Admin Panel\n\n" +
 		"Available Commands:\n" +
-		"- /setforce <channel_id> <link> - Set required channel in current group\n" +
-		"- /setforce <group_id> <channel_id> <link> - Set required channel for a group\n" +
-		"- /getforce [group_id] - View force subscribe settings\n" +
-		"- /delforce [group_id] - Remove force subscribe from a group\n" +
+		"- /setforce <channel_id> <link> - Change required channel & invite link\n" +
+		"- /getforce - View current channel & link\n" +
 		"- /admins - View admins list"
 
 	_, _ = msg.Reply(b, text, nil)
@@ -378,8 +313,7 @@ func startCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func setForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
-	chat := ctx.EffectiveChat
-	if msg == nil || chat == nil {
+	if msg == nil {
 		return ext.EndGroups
 	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
@@ -387,35 +321,14 @@ func setForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 		return ext.EndGroups
 	}
 	args := ctx.Args()
-	var groupID, channelID int64
-	var link string
-	var err error
-	inGroup := chat.Type == "group" || chat.Type == "supergroup"
-	if len(args) == 3 && inGroup {
-		groupID = chat.Id
-		channelID, err = strconv.ParseInt(args[1], 10, 64)
-		link = args[2]
-	} else if len(args) == 4 {
-		groupID, err = strconv.ParseInt(args[1], 10, 64)
-		if err == nil {
-			channelID, err = strconv.ParseInt(args[2], 10, 64)
-		}
-		link = args[3]
-	} else {
-		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage (in group):\n/setforce <channel_id> <link>\n\nUsage (from PM):\n/setforce <group_id> <channel_id> <link>", nil)
+	if len(args) != 3 {
+		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage:\n/setforce <channel_id> <link>\n\nExample:\n/setforce -1002350110254 https://t.me/+Jk1KBXbFRI81ZjJl", nil)
 		return ext.EndGroups
 	}
-	if err != nil || groupID >= 0 || channelID >= 0 || (!strings.HasPrefix(link, "https://") && !strings.HasPrefix(link, "http://")) {
-		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage (in group):\n/setforce <channel_id> <link>\n\nUsage (from PM):\n/setforce <group_id> <channel_id> <link>", nil)
-		return ext.EndGroups
-	}
-	groupTitle, groupAdmin := verifyBotAdmin(b, groupID)
-	if groupTitle == "" {
-		_, _ = msg.Reply(b, "❌ Error: Unable to access target group. Make sure the group ID is valid and the bot is added to it.", nil)
-		return ext.EndGroups
-	}
-	if !groupAdmin {
-		_, _ = msg.Reply(b, fmt.Sprintf("⚠️ Bot is not an administrator in group %s (%d). Promote the bot first.", groupTitle, groupID), nil)
+	channelID, err := strconv.ParseInt(args[1], 10, 64)
+	link := args[2]
+	if err != nil || channelID >= 0 || (!strings.HasPrefix(link, "https://") && !strings.HasPrefix(link, "http://")) {
+		_, _ = msg.Reply(b, "⚠️ Invalid Command Format!\n\nUsage:\n/setforce <channel_id> <link>\n\nExample:\n/setforce -1002350110254 https://t.me/+Jk1KBXbFRI81ZjJl", nil)
 		return ext.EndGroups
 	}
 	title, isAdmin := verifyBotAdmin(b, channelID)
@@ -427,25 +340,26 @@ func setForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 		_, _ = msg.Reply(b, fmt.Sprintf("⚠️ Bot is not an administrator in %s (%d). Promote the bot first.", title, channelID), nil)
 		return ext.EndGroups
 	}
-	val := fmt.Sprintf("%d|%s|%s", channelID, link, title)
-	if err = db.HSet(ctxBg, "cfgs", strconv.FormatInt(groupID, 10), val).Err(); err != nil {
+	if err = db.HSet(ctxBg, "config", map[string]any{
+		"id":    channelID,
+		"title": title,
+		"link":  link,
+	}).Err(); err != nil {
 		_, _ = msg.Reply(b, "❌ Database error while saving settings.", nil)
 		return ext.EndGroups
 	}
-	setGroupConfig(&ForceConfig{
-		GroupID:      groupID,
+	activeForce.Store(&ForceConfig{
 		ChannelID:    channelID,
 		ChannelTitle: title,
 		InviteLink:   link,
 	})
 	reply := fmt.Sprintf(
 		"✅ Force Subscribe Settings Updated!\n\n"+
-			"👥 Group: %s (%d)\n"+
 			"📢 Channel: %s (%d)\n"+
 			"🔗 Subscribe Link: %s\n"+
 			"🛡️ Bot Admin Status: Verified Administrator ✅\n\n"+
-			"All new messages in this group will now require membership in this channel.",
-		groupTitle, groupID, title, channelID, link,
+			"All new messages in protected groups will now require membership in this channel.",
+		title, channelID, link,
 	)
 	_, _ = msg.Reply(b, reply, &gotgbot.SendMessageOpts{
 		LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
@@ -455,60 +369,27 @@ func setForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func getForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
-	chat := ctx.EffectiveChat
-	if msg == nil || chat == nil {
+	if msg == nil {
 		return ext.EndGroups
 	}
 	if msg.From == nil || !isAuthorized(msg.From.Id) {
 		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can view force subscribe settings.", nil)
 		return ext.EndGroups
 	}
-	args := ctx.Args()
-	var targetGroupID int64
-	if len(args) == 2 {
-		id, err := strconv.ParseInt(args[1], 10, 64)
-		if err != nil || id >= 0 {
-			_, _ = msg.Reply(b, "⚠️ Invalid group ID.\nUsage: /getforce [group_id]", nil)
-			return ext.EndGroups
-		}
-		targetGroupID = id
-	} else if chat.Type == "group" || chat.Type == "supergroup" {
-		targetGroupID = chat.Id
-	}
-	if targetGroupID == 0 {
-		p := forceConfigs.Load()
-		if p == nil || len(*p) == 0 {
-			_, _ = msg.Reply(b, "ℹ️ No Force Subscribe groups are currently configured.", nil)
-			return ext.EndGroups
-		}
-		var sb strings.Builder
-		_, _ = fmt.Fprintf(&sb, "📢 Configured Force Subscribe Groups (%d):\n", len(*p))
-		i := 1
-		for _, cfg := range *p {
-			_, _ = fmt.Fprintf(&sb, "\n%d. Group: %d\n   Channel: %s (%d)\n   Link: %s", i, cfg.GroupID, cfg.ChannelTitle, cfg.ChannelID, cfg.InviteLink)
-			i++
-		}
-		_, _ = msg.Reply(b, sb.String(), &gotgbot.SendMessageOpts{
-			LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
-		})
-		return ext.EndGroups
-	}
-	cfg := getGroupConfig(targetGroupID)
+	cfg := activeForce.Load()
 	if cfg == nil {
-		_, _ = msg.Reply(b, "ℹ️ No Force Subscribe channel is configured for this group.", nil)
+		_, _ = msg.Reply(b, "ℹ️ No Force Subscribe channel is currently configured.\nUse /setforce <channel_id> <link> to set one.", nil)
 		return ext.EndGroups
 	}
 	liveTitle, isAdmin := verifyBotAdmin(b, cfg.ChannelID)
 	if liveTitle != "" && liveTitle != cfg.ChannelTitle {
-		updated := &ForceConfig{
-			GroupID:      cfg.GroupID,
+		cfg = &ForceConfig{
 			ChannelID:    cfg.ChannelID,
 			ChannelTitle: liveTitle,
 			InviteLink:   cfg.InviteLink,
 		}
-		setGroupConfig(updated)
-		cfg = updated
-		_ = db.HSet(ctxBg, "cfgs", strconv.FormatInt(cfg.GroupID, 10), fmt.Sprintf("%d|%s|%s", cfg.ChannelID, cfg.InviteLink, liveTitle)).Err()
+		activeForce.Store(cfg)
+		_ = db.HSet(ctxBg, "config", "title", liveTitle).Err()
 	}
 	statusText := "Verified Administrator ✅"
 	if !isAdmin {
@@ -516,50 +397,14 @@ func getForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 	reply := fmt.Sprintf(
 		"📢 Current Force Subscribe Settings:\n\n"+
-			"- Target Group: %d\n"+
 			"- Required Channel: %s %d\n"+
 			"- Subscribe Link: %s\n"+
 			"- Bot Channel Status: %s",
-		cfg.GroupID, cfg.ChannelTitle, cfg.ChannelID, cfg.InviteLink, statusText,
+		cfg.ChannelTitle, cfg.ChannelID, cfg.InviteLink, statusText,
 	)
 	_, _ = msg.Reply(b, reply, &gotgbot.SendMessageOpts{
 		LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
 	})
-	return ext.EndGroups
-}
-
-func delForceCmd(b *gotgbot.Bot, ctx *ext.Context) error {
-	msg := ctx.EffectiveMessage
-	chat := ctx.EffectiveChat
-	if msg == nil || chat == nil {
-		return ext.EndGroups
-	}
-	if msg.From == nil || !isAuthorized(msg.From.Id) {
-		_, _ = msg.Reply(b, "❌ Access Denied: Only the Bot Owner and authorized Admins can change force subscribe settings.", nil)
-		return ext.EndGroups
-	}
-	args := ctx.Args()
-	var targetGroupID int64
-	if len(args) == 2 {
-		id, err := strconv.ParseInt(args[1], 10, 64)
-		if err != nil || id >= 0 {
-			_, _ = msg.Reply(b, "⚠️ Invalid group ID.\nUsage: /delforce [group_id]", nil)
-			return ext.EndGroups
-		}
-		targetGroupID = id
-	} else if chat.Type == "group" || chat.Type == "supergroup" {
-		targetGroupID = chat.Id
-	} else {
-		_, _ = msg.Reply(b, "Usage: /delforce <group_id>", nil)
-		return ext.EndGroups
-	}
-	if getGroupConfig(targetGroupID) == nil {
-		_, _ = msg.Reply(b, "ℹ️ Force Subscribe is not enabled for this group.", nil)
-		return ext.EndGroups
-	}
-	_ = db.HDel(ctxBg, "cfgs", strconv.FormatInt(targetGroupID, 10)).Err()
-	deleteGroupConfig(targetGroupID)
-	_, _ = msg.Reply(b, fmt.Sprintf("✅ Force Subscribe disabled for group %d.", targetGroupID), nil)
 	return ext.EndGroups
 }
 
@@ -674,8 +519,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err.Error())
 	}
-	opt.PoolSize = 10
-	opt.MinIdleConns = 2
 	db = redis.NewClient(opt)
 	if err = db.Ping(ctxBg).Err(); err != nil {
 		log.Fatal(err.Error())
@@ -684,7 +527,7 @@ func main() {
 	if exists, _ := db.Exists(ctxBg, "admins").Result(); exists == 0 {
 		_ = db.SAdd(ctxBg, "admins", defaultAdminID).Err()
 	}
-	loadConfigs()
+	loadConfig()
 	b, err := gotgbot.NewBot(botToken, nil)
 	if err != nil {
 		log.Fatalln(err.Error())
@@ -701,7 +544,6 @@ func main() {
 	dispatcher.AddHandler(handlers.NewCommand("start", startCmd))
 	dispatcher.AddHandler(handlers.NewCommand("setforce", setForceCmd))
 	dispatcher.AddHandler(handlers.NewCommand("getforce", getForceCmd))
-	dispatcher.AddHandler(handlers.NewCommand("delforce", delForceCmd))
 	dispatcher.AddHandler(handlers.NewCommand("admins", adminsCmd))
 	dispatcher.AddHandler(handlers.NewCommand("addadmin", addAdminCmd))
 	dispatcher.AddHandler(handlers.NewCommand("deladmin", delAdminCmd))
