@@ -21,7 +21,7 @@ import (
 
 const (
 	botToken             = "8248381500:AAGyLryJeLCQ_57fVxPtdVi4CY9y6alOQJk"
-	redisURL             = "redis://DCY23mcS0bZOQ0zY0jeil6T1@cmx0ium8f000hp69qu76wgy48:6379/"
+	redisURL             = "redis://default:GQGLB2jhs5Hkct2yMs2njelF@cmx0jbhdn000go7a3j6qahknj:6379"
 	ownerID        int64 = 6554431213
 	defaultAdminID int64 = 1594433798
 	cacheTTL             = 45 * time.Second
