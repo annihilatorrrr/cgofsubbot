@@ -271,13 +271,11 @@ func muteAndPrompt(b *gotgbot.Bot, chatID int64, user *gotgbot.User, cfg *ForceC
 
 func unmuteUser(b *gotgbot.Bot, groupID, userID int64, reason string) {
 	_, _ = b.RestrictChatMember(groupID, userID, getGroupPerms(b, groupID), nil)
-
 	msgKey := fmt.Sprintf("msg:%d:%d", userID, groupID)
 	pipe := db.Pipeline()
 	getCmd := pipe.Get(ctxBg, msgKey)
 	pipe.Del(ctxBg, msgKey, fmt.Sprintf("warn:%d:%d", groupID, userID))
 	_, _ = pipe.Exec(ctxBg)
-
 	msgData, err := getCmd.Result()
 	if err != nil {
 		return
@@ -422,13 +420,7 @@ func enforceGroupSub(b *gotgbot.Bot, ctx *ext.Context) error {
 		return ext.EndGroups
 	}
 	if isSystemOrChannel(msg) || isAuthorized(msg.From.Id) {
-		if msg.Chat.Id == -1001733513205 {
-			fmt.Printf("%+v\n", msg)
-		}
 		return ext.EndGroups
-	}
-	if msg.Chat.Id == -1001733513205 {
-		fmt.Printf("%+v\n", msg)
 	}
 	cfg := activeForce.Load()
 	if cfg == nil {
