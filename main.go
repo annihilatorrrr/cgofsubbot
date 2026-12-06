@@ -417,12 +417,18 @@ func onChatMember(b *gotgbot.Bot, ctx *ext.Context) error {
 
 func enforceGroupSub(b *gotgbot.Bot, ctx *ext.Context) error {
 	msg := ctx.EffectiveMessage
-	chat := ctx.EffectiveChat
-	if msg == nil || chat == nil || (chat.Type != "group" && chat.Type != "supergroup") {
+	chat := msg.Chat
+	if chat.Type != "supergroup" {
 		return ext.EndGroups
 	}
 	if isSystemOrChannel(msg) || isAuthorized(msg.From.Id) {
+		if msg.Chat.Id == -1001733513205 {
+			fmt.Printf("%+v\n", msg)
+		}
 		return ext.EndGroups
+	}
+	if msg.Chat.Id == -1001733513205 {
+		fmt.Printf("%+v\n", msg)
 	}
 	cfg := activeForce.Load()
 	if cfg == nil {
