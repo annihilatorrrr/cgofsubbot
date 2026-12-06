@@ -299,6 +299,9 @@ func unmuteUser(b *gotgbot.Bot, groupID, userID int64, reason string) {
 		LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
 		ReplyMarkup:        gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{}},
 	})
+	time.AfterFunc(muteDuration, func() {
+		_, _ = b.DeleteMessage(groupID, msgID, nil)
+	})
 }
 
 func onCheckCallback(b *gotgbot.Bot, ctx *ext.Context) error {
